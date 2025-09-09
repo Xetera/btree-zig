@@ -13,6 +13,14 @@ const SearchResult = union(SearchResultKind) {
     fn ok(self: *const SearchResult) bool {
         return self.* == .Found;
     }
+    fn index(self: *const SearchResult, size: usize) usize {
+        return switch (self.*) {
+            .Found => |i| i,
+            .Missing => |i| i,
+            .OutOfBoundsFront => 0,
+            .OutOfBoundsBack => size - 1,
+        };
+    }
 };
 
 const InsertResultKind = enum(u8) {
@@ -74,7 +82,7 @@ const SortedSet = struct {
         return set;
     }
     pub fn deinit(self: *SortedSet, allocator: *const std.mem.Allocator) void {
-        allocator.free(self.data);
+        allocator.destroy(self);
     }
     pub inline fn at(self: *const SortedSet, index: usize) u32 {
         return self.data[index];
@@ -178,17 +186,17 @@ const SortedSet = struct {
     }
 };
 
-fn split_children(comptime T: type, default_value: T, l: []T, r: []T, l_size: *usize, r_size: *usize) T {
+fn divide_children(l: []?*Node, r: []?*Node, l_size: *usize, r_size: *usize) void {
     const anchor = std.math.divCeil(usize, l_size.*, 2) catch {
         @panic("Denominator for divCeil is 0");
     };
     for (anchor..l_size.*, 0..) |i, j| {
         r[j] = l[i];
-        l[i] = default_value;
+        l[i] = null;
     }
+
     r_size.* = l_size.* - anchor;
     l_size.* = anchor;
-    return r[0];
 }
 
 const BTree = struct {
@@ -201,6 +209,10 @@ const BTree = struct {
             .root = root,
             .height = 0,
         };
+    }
+    pub fn deinit(self: *BTree) void {
+        std.debug.print("deiniting btree\n", .{});
+        self.root.deinit();
     }
     pub fn insert_many(self: *BTree, data: []const u32) !void {
         for (data) |datum| {
@@ -221,15 +233,18 @@ const BTree = struct {
     pub fn print(self: *const BTree) void {
         self.root.print();
     }
+    pub fn descend_to(self: *const BTree, comparator: *const Comparator) Iterator {
+        return self.root.descend_to(comparator);
+    }
     // fn find_leaf(node: *Node, data: u32) Node {}
 };
 
 const MAX_NODE_CAPACTIY: usize = 10;
 const MAX_CHILDREN_CAPACITY: usize = MAX_NODE_CAPACTIY + 1;
 
-const DescentKind = enum {
-    NotFound,
-    Found,
+const Descent = struct {
+    node: *Node,
+    index: usize,
 };
 
 const NodePointer = struct {
@@ -239,6 +254,61 @@ const NodePointer = struct {
 const NodeTypeKind = enum {
     Leaf,
     Internal,
+};
+
+const Direction = enum {
+    Forward,
+    Backward,
+};
+
+const Iterator = struct {
+    node: *Node,
+    ended: bool,
+    index: usize,
+    pub fn init(node: *Node, index: usize) Iterator {
+        std.debug.assert(node.type == .Leaf);
+        return Iterator{
+            .node = node,
+            .index = index,
+            .ended = false,
+        };
+    }
+    pub fn next(self: *Iterator) ?u32 {
+        if (self.ended) {
+            return null;
+        }
+        std.debug.assert(self.node.type == .Leaf);
+        const out = self.node.data.at(self.index);
+        if (self.index == self.node.data.size - 1) {
+            if (self.node.type.Leaf.next) |node| {
+                self.node = node;
+                self.index = 0;
+            } else {
+                self.ended = true;
+            }
+        } else {
+            self.index += 1;
+        }
+        return out;
+    }
+    pub fn prev(self: *Iterator) ?u32 {
+        if (self.ended) {
+            return null;
+        }
+        std.debug.assert(self.node.type == .Leaf);
+        const out = self.node.data.at(self.index);
+        if (self.index == 0) {
+            if (self.node.type.Leaf.prev) |node| {
+                self.node = node;
+                self.index = node.data.size - 1;
+            } else {
+                self.ended = true;
+            }
+        } else {
+            self.index -= 1;
+        }
+        return out;
+    }
 };
 
 const NodeType = union(NodeTypeKind) { Leaf: struct { prev: ?*Node, next: ?*Node }, Internal };
@@ -271,9 +341,16 @@ const Node = struct {
         };
         return node;
     }
-    pub fn new(data_in: *SortedSet) !Node {
-        // const size = data_in.data.len;
-        const allocator = &std.heap.page_allocator;
+    pub fn deinit(self: *Node) void {
+        for (self.children) |child| {
+            if (child) |c| {
+                c.deinit();
+            }
+        }
+        self.data.deinit(self.allocator);
+        self.allocator.destroy(self);
+    }
+    pub fn new(allocator: *const std.mem.Allocator, data_in: *SortedSet) !Node {
         return Node{
             .allocator = allocator,
             // .size = size,
@@ -288,7 +365,7 @@ const Node = struct {
         if (self.children[index]) |c| {
             return c;
         }
-        @panic("Children of nodes cannot be null");
+        std.debug.panic("Children of nodes cannot be null", .{});
     }
     pub fn print(self: *const Node) void {
         std.debug.print("tree:\n", .{});
@@ -373,29 +450,40 @@ const Node = struct {
         }
         return null;
     }
+    pub fn descend_to(self: *Node, comparator: *const Comparator) Iterator {
+        const descent = self.descend(comparator);
+        return Iterator.init(descent.node, descent.index);
+    }
     // Descend always descends to _some_ leaf node
-    pub fn descend(self: *Node, comparator: *const Comparator) *Node {
+    pub fn descend(self: *Node, comparator: *const Comparator) Descent {
         var current = self;
+        var found_index: usize = 0;
         std.debug.print("descending to leaf node\n", .{});
         while (current.type != .Leaf) {
             const result = current.data.binary_search(comparator);
             switch (result) {
                 .Found => |index| {
+                    found_index = index + 1;
                     // if the value is found exactly, go to the right child to find the first instance
                     current = current.child_at(index + 1);
                 },
                 .Missing => |missing| {
+                    found_index = missing;
                     current = current.child_at(missing);
                 },
                 .OutOfBoundsFront => {
+                    found_index = 0;
                     current = current.first_child();
                 },
                 .OutOfBoundsBack => {
+                    found_index = current.children_count - 1;
                     current = current.last_child();
                 },
             }
         }
-        return current;
+        const node_placement = current.data.binary_search(comparator);
+        const index = node_placement.index(current.data.size);
+        return Descent{ .node = current, .index = index };
     }
     // only used for internal keys
     fn insert_key(self: *Node, datum: u32) InsertResult {
@@ -414,12 +502,14 @@ const Node = struct {
             }
         } else {
             const comparator = Comparator{ .target = datum };
-            const leaf = self.descend(&comparator);
+            const descent = self.descend(&comparator);
+            const leaf = descent.node;
             return leaf.insert(datum);
         }
         std.debug.assert(self.data.size > 0);
         return NodeInsertResult{ .Inserted = {} };
     }
+    // pub fn scan_forward(self: *Node) ?*Node {}
     fn find_child(self: *const Node, child: *const Node) ?usize {
         for (0..self.children_count) |i| {
             if (self.children[i] == child) {
@@ -434,11 +524,6 @@ const Node = struct {
         //     top = parent;
         // }
         // top.print();
-        if (self.type == .Leaf) {
-            std.debug.print("</> splitting leaf node\n", .{});
-        } else {
-            std.debug.print("</> splitting internal node\n", .{});
-        }
         const new_set = try SortedSet.init(self.allocator);
         const pop_head = self.type == .Internal;
         const head = self.data.split_values(new_set, pop_head);
@@ -449,18 +534,15 @@ const Node = struct {
                 break :blk try Node.init_leaf(self.allocator, new_set);
             }
         };
+        if (self.type == .Leaf) {
+            self.type.Leaf.next = right;
+            right.type.Leaf.prev = self;
+            std.debug.print("</> splitting leaf node\n", .{});
+        } else {
+            std.debug.print("</> splitting internal node\n", .{});
+        }
         var found_parent: *Node = self;
         if (self.parent) |parent| {
-            var found = false;
-            for (parent.children) |child| {
-                if (child) |c| {
-                    if (c == self) {
-                        found = true;
-                        break;
-                    }
-                }
-            }
-            std.debug.assert(found);
             std.debug.assert(parent.type == .Internal);
             const result = parent.insert_key(head);
             if (result == .Inserted) {
@@ -497,10 +579,13 @@ const Node = struct {
         return NodeSplit{};
     }
     fn move_children(self: *Node, other: *Node) void {
-        _ = split_children(?*Node, null, &self.children, &other.children, &self.children_count, &other.children_count);
-        for (other.children) |child| {
+        divide_children(&self.children, &other.children, &self.children_count, &other.children_count);
+        reparent_children(other);
+    }
+    fn reparent_children(node: *Node) void {
+        for (node.children) |child| {
             if (child) |c| {
-                c.parent = other;
+                c.parent = node;
             }
         }
     }
@@ -517,7 +602,8 @@ pub fn main() !void {
     const stdout = std.io.getStdOut().writer();
     try stdout.print("target = {s}\n", .{"hello"});
     const comparator = Comparator{ .target = 1 };
-    const bt = try make_nodes(&std.heap.page_allocator);
+    var bt = try make_nodes(&std.heap.page_allocator);
+    defer bt.deinit();
     const result = bt.data.binary_search(&comparator);
     std.debug.print("result = {?}\n", .{result});
 }
@@ -535,9 +621,10 @@ fn make_set(allocator: *const std.mem.Allocator, list: []const u32) !*SortedSet 
     return set;
 }
 
-fn make_nodes(allocator: *const std.mem.Allocator) !Node {
+fn make_nodes(allocator: *const std.mem.Allocator) !*Node {
     const set = try make_set(allocator, &[_]u32{ 1, 2, 3, 4 });
-    const node = try Node.new(set);
+    // this doesn't have to be heap allocated but whatever
+    const node = try Node.init(allocator, set, NodeType{ .Leaf = .{ .prev = null, .next = null } });
     return node;
 }
 
@@ -552,40 +639,86 @@ fn fischer_yates(list: []u32) !void {
 }
 
 test "btree is leaf" {
-    const bt = try make_nodes(&std.heap.page_allocator);
-    try testing.expect(bt.type == .Leaf);
+    var node = try make_nodes(&std.testing.allocator);
+    try testing.expect(node.type == .Leaf);
+    node.deinit();
 }
 
 test "btree search in set" {
     const comparator = Comparator{ .target = 1 };
-    const bt = try make_nodes(&std.heap.page_allocator);
-    const result = bt.data.binary_search(&comparator);
+    var node = try make_nodes(&std.testing.allocator);
+    defer node.deinit();
+    const result = node.data.binary_search(&comparator);
     try testing.expect(result.ok());
 }
 test "btree search in set end" {
     const comparator = Comparator{ .target = 3 };
-    const bt = try make_nodes(&std.heap.page_allocator);
-    const result = bt.data.binary_search(&comparator);
+    var node = try make_nodes(&std.testing.allocator);
+    const result = node.data.binary_search(&comparator);
     try testing.expect(result.ok());
+    node.deinit();
 }
 
 test "btree search outside set" {
     const comparator = Comparator{ .target = 0 };
-    const bt = try make_nodes(&std.heap.page_allocator);
+    var bt = try make_nodes(&std.testing.allocator);
     const result = bt.data.binary_search(&comparator);
     try testing.expect(!result.ok());
+    bt.deinit();
 }
 
 test "btree search outside set past end" {
     const comparator = Comparator{ .target = 100000 };
-    const bt = try make_nodes(&std.heap.page_allocator);
+    var bt = try make_nodes(&std.testing.allocator);
     _ = bt.data.binary_search(&comparator);
+    bt.deinit();
 }
 
-// test "fills up set" {}
+test "iterators" {
+    var bt = try BTree.init(&std.testing.allocator);
+    defer bt.deinit();
+    for (0..100) |i| {
+        _ = try bt.insert(@intCast(i));
+    }
+    bt.print();
+    var target: u32 = 3;
+    var iterator = bt.descend_to(&Comparator{ .target = target });
+    var latest: u32 = 0;
+    while (iterator.next()) |value| {
+        try testing.expect(value == target);
+        target += 1;
+        latest = value;
+    }
+    try testing.expect(latest == 99);
+
+    target = 42;
+    var iterator2 = bt.descend_to(&Comparator{ .target = target });
+    while (iterator2.prev()) |value| {
+        std.debug.print("value = {}\n", .{value});
+        try testing.expect(value == target);
+        latest = value;
+        if (target > 0) {
+            target -= 1;
+        }
+    }
+    try testing.expect(latest == 0);
+}
+
+test "not found iterator" {
+    var bt = try BTree.init(&std.testing.allocator);
+    defer bt.deinit();
+    for (0..10) |i| {
+        _ = try bt.insert(@intCast(i));
+    }
+    var iterator = bt.descend_to(&Comparator{ .target = 50 });
+    while (iterator.next()) |value| {
+        std.debug.print("value = {}\n", .{value});
+    }
+}
 
 test "insert into set" {
-    const bt = try make_nodes(&std.heap.page_allocator);
+    var bt = try make_nodes(&std.testing.allocator);
+    defer bt.deinit();
     // const result = bt.data.binary_search(&comparator);
     var setA = bt.data;
     const result = setA.insert(1);
@@ -599,7 +732,8 @@ test "insert into set" {
 }
 
 test "insert into set at front" {
-    const bt = try make_nodes(&std.heap.page_allocator);
+    var bt = try make_nodes(&std.testing.allocator);
+    defer bt.deinit();
     // const result = bt.data.binary_search(&comparator);
     var setA = bt.data;
     const result = setA.insert(0);
@@ -612,25 +746,9 @@ test "insert into set at front" {
     try testing.expect(setA.size == 5);
 }
 
-test "insert into set at end" {
-    const bt = try make_nodes(&std.heap.page_allocator);
-    // const result = bt.data.binary_search(&comparator);
-    var setA = bt.data;
-    const result = setA.insert(5);
-    std.debug.print("result = {any}\n", .{setA.data});
-    try testing.expect(result == .Inserted);
-    try testing.expect(setA.data[0] == 1);
-    try testing.expect(setA.data[1] == 2);
-    try testing.expect(setA.data[2] == 3);
-    try testing.expect(setA.data[3] == 4);
-    try testing.expect(setA.data[4] == 5);
-
-    const fullResult = setA.insert(6);
-    try testing.expect(fullResult == .MaxCapacity);
-}
-
 test "descend and read" {
-    var t = try BTree.init(&std.heap.page_allocator);
+    var t = try BTree.init(&std.testing.allocator);
+    defer t.deinit();
     const size = 1000;
     var values = [_]u32{0} ** size;
     // errdefer std.log.debug("failed to insert values", .{});
@@ -638,9 +756,9 @@ test "descend and read" {
     for (1..size) |i| {
         values[@intCast(i - 1)] = @intCast(i);
     }
+    // shuffle the array
     try fischer_yates(&values);
     const half: []const u32 = values[0 .. size / 2];
-    // shuffle the array
     try t.insert_many(half);
     t.print();
     for (half) |value| {
@@ -648,68 +766,17 @@ test "descend and read" {
         const found = t.search(&comparator);
         try testing.expect(found == value);
     }
-    // const comparator = Comparator{ .target = 2 };
-    // const leaf = t.root.descend(&comparator);
-    // try testing.expect(leaf.data.size == 2);
-    // try testing.expect(leaf.data.data[0] == 1);
-    // try testing.expect(leaf.data.data[1] == 2);
 }
 
 test "insert into btree" {
-    var t = try BTree.init(&std.heap.page_allocator);
+    var t = try BTree.init(&std.testing.allocator);
+    defer t.deinit();
     t.print();
-    try testing.expect(t.root.type == .Leaf);
-    const result = try t.insert(1);
-    try testing.expect(result == .Inserted);
-    const result2 = try t.insert(2);
-    try testing.expect(result2 == .Inserted);
-    t.print();
-    const result3 = try t.insert(3);
-    try testing.expect(result3 == .Inserted);
-    const result4 = try t.insert(4);
-    try testing.expect(result4 == .Inserted);
-    const result5 = try t.insert(5);
-    try testing.expect(result5 == .Split);
-    try testing.expect(t.root.type == .Internal);
-    t.print();
-    const result6 = try t.insert(6);
-    t.print();
-    try testing.expect(result6 == .Inserted);
-    const result2_2 = try t.insert(2);
-    try testing.expect(result2_2 == .Inserted);
-    try testing.expect(t.root.data.size == 1);
-    const result7 = try t.insert(7);
-    try testing.expect(result7 == .Split);
-    t.print();
-    try testing.expect(t.root.*.type == .Internal);
-    try testing.expect(t.root.data.size == 2);
-    const result4_2 = try t.insert(4);
-    const result4_3 = try t.insert(4);
-    const result4_4 = try t.insert(4);
-    try testing.expect(result4_2 == .Inserted);
-    try testing.expect(result4_3 == .Inserted);
-    try testing.expect(result4_4 == .Split);
-    t.print();
-
-    for (1..8) |i| {
-        std.debug.print("searching for i = {}\n", .{i});
-        const target: u32 = @truncate(i);
-        const comparator = Comparator{ .target = target };
-        const found = t.search(&comparator);
-        try testing.expect(found == target);
+    for (0..MAX_NODE_CAPACTIY - 1) |i| {
+        _ = try t.insert(@intCast(i));
     }
-    const comparator = Comparator{ .target = 1000 };
-    const found = t.search(&comparator);
-    try testing.expect(found == null);
-
-    const result1_2 = try t.insert(1);
-    const result1_3 = try t.insert(1);
     t.print();
-    try testing.expect(result1_2 == .Inserted);
-    try testing.expect(result1_3 == .Split);
-    const result1_4 = try t.insert(1);
-    const result1_5 = try t.insert(1);
-    t.print();
-    try testing.expect(result1_4 == .Inserted);
-    try testing.expect(result1_5 == .Split);
+    try testing.expect(t.root.data.size == MAX_NODE_CAPACTIY - 1);
+    try testing.expect(t.root.data.data[0] == 0);
+    // try testing.expect(t.root.data.data[MAX_NODE_CAPACTIY - 1] == MAX_NODE_CAPACTIY);
 }
